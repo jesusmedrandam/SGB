@@ -204,12 +204,12 @@ export async function listReproduction(context: PropertyContext) {
     pool.query(`SELECT p.id, p.cow_id AS "cowId", a.name AS "cowName", p.heat_id AS "heatId",
       p.father_id AS "fatherId", p.external_father AS "externalFather", p.service_id AS "serviceId",
       p.conception_method AS "conceptionMethod", p.confirmation_method AS "confirmationMethod",
-      p.confirmed_on::text AS "confirmedOn", p.expected_birth_on::text AS "expectedBirthOn",
+      p.conception_on::text AS "conceptionOn", p.confirmed_on::text AS "confirmedOn", p.expected_birth_on::text AS "expectedBirthOn",
       p.gestation_days AS "gestationDays", CASE WHEN a.transferred_out_at IS NOT NULL AND p.status='CONFIRMED'
         THEN 'TRANSFERRED' ELSE p.status END AS status, p.notes
       FROM reproduction_pregnancy p JOIN animal a ON a.id = p.cow_id
       WHERE p.property_id = $1 ORDER BY p.confirmed_on DESC, p.created_at DESC LIMIT 300`, [context.propertyId]),
-    pool.query(`SELECT b.id, b.pregnancy_id AS "pregnancyId", b.mother_id AS "motherId",
+    pool.query(`SELECT b.id, b.pregnancy_id AS "pregnancyId", b.entry_mode AS "entryMode", b.mother_id AS "motherId",
       a.name AS "motherName", b.occurred_on::text AS "occurredOn",
       b.live_count AS "liveCount", b.stillborn_count AS "stillbornCount", b.notes,b.kind,
       COALESCE((SELECT json_agg(json_build_object('id', c.id, 'name', c.name, 'sex', c.sex,
@@ -219,7 +219,8 @@ export async function listReproduction(context: PropertyContext) {
         WHERE bc.birth_id = b.id), '[]'::json) AS calves
       FROM reproduction_birth b JOIN animal a ON a.id = b.mother_id
       WHERE b.property_id = $1 ORDER BY b.occurred_on DESC, b.created_at DESC LIMIT 300`, [context.propertyId]),
-    pool.query(`SELECT l.id, l.pregnancy_id AS "pregnancyId", l.cow_id AS "cowId",
+    pool.query(`SELECT l.id, l.pregnancy_id AS "pregnancyId", l.entry_mode AS "entryMode",
+      l.approximate_date AS "approximateDate", l.loss_cause AS cause, l.estimated_months::float AS "estimatedMonths", l.cow_id AS "cowId",
       a.name AS "cowName", l.occurred_on::text AS "occurredOn", l.notes
       FROM reproduction_loss l JOIN animal a ON a.id = l.cow_id
       WHERE l.property_id = $1 ORDER BY l.occurred_on DESC, l.created_at DESC LIMIT 300`, [context.propertyId]),
@@ -306,6 +307,9 @@ export async function cancelService(auth: AuthState, context: PropertyContext,
 export async function listReproductionCandidates(context: PropertyContext) {
   const result = await pool.query<{ id: string; name: string; sex: CowRow['sex'] }>(
     `SELECT id, name, sex,birth_date::text AS "birthDate",
+      (SELECT ap.parent_animal_id FROM animal_parentage ap WHERE ap.child_animal_id=animal.id
+        AND ap.property_id=animal.property_id AND ap.role='MOTHER' AND ap.removed_at IS NULL LIMIT 1) AS "motherId",
+      EXISTS(SELECT FROM reproduction_birth_calf bc WHERE bc.animal_id=animal.id) AS "hasBirth",
       (SELECT id FROM reproduction_pregnancy WHERE cow_id=animal.id AND status='CONFIRMED' LIMIT 1) AS "activePregnancyId"
       FROM animal WHERE property_id = $1 AND species_code = 'BOVINE'
       AND record_status = 'CURRENT' AND availability_status_code = 'ACTIVE'
@@ -492,6 +496,23 @@ async function lockPregnancy(client: PoolClient, context: PropertyContext, id: s
   return pregnancy;
 }
 
+// Serialize untracked outcomes on the same cow lock used for pregnancy transitions.
+async function outcomeSource(client:PoolClient, context:PropertyContext, accountId:string, input:BirthInput | LossInput) {
+  if (input.pregnancyId) return lockPregnancy(client,context,input.pregnancyId);
+  if (!input.cowId || !input.entryMode || input.entryMode==='TRACKED')
+    throw invalidRequest('MISSING_OUTCOME_SOURCE','Selecciona la hembra o su preñez.');
+  const config=await settings(client,context.propertyId);
+  const cow=await eligibleAnimal(client,context,input.cowId,'FEMALE',accountId,input.occurredOn,true,config.minimumCowMonths);
+  const open=await client.query(`SELECT 1 FROM reproduction_pregnancy
+    WHERE cow_id=$1 AND status='CONFIRMED' AND
+    ($2::text<>'HISTORICAL' OR coalesce(conception_on,confirmed_on)<=$3::date)`,
+    [cow.id,input.entryMode,input.occurredOn]);
+  if (open.rowCount) throw conflict('PREGNANCY_LINK_REQUIRED',
+    'Hay una preñez confirmada para esa fecha. Selecciónala para registrar su desenlace.');
+  return {id:null,account_id:accountId,cow_id:cow.id,confirmed_on:input.occurredOn,
+    father_id:null,external_father:null};
+}
+
 export async function recordBirth(auth: AuthState, context: PropertyContext,
   input: BirthInput, metadata: RequestMetadata) {
   try {
@@ -500,7 +521,7 @@ export async function recordBirth(auth: AuthState, context: PropertyContext,
       await requireSection(client,context,'REPRODUCTION_BIRTHS');
       if (input.occurredOn > today) throw invalidRequest('FUTURE_REPRODUCTION_DATE',
         'La fecha del parto no puede ser futura.');
-      const pregnancy = await lockPregnancy(client, context, input.pregnancyId);
+      const pregnancy = await outcomeSource(client, context, accountId, input);
       if (pregnancy.account_id !== accountId || input.occurredOn < pregnancy.confirmed_on)
         throw invalidRequest('BIRTH_DATE_INVALID', 'El parto no puede preceder a la confirmación.');
       const mother = await client.query<CowRow>(
@@ -510,16 +531,16 @@ export async function recordBirth(auth: AuthState, context: PropertyContext,
       if (!mother.rows[0]) throw invalidRequest('MOTHER_UNAVAILABLE', 'La madre no está disponible.');
       const birth = await client.query<{ id: string }>(
         `INSERT INTO reproduction_birth(account_id, property_id, pregnancy_id, mother_id,
-          occurred_on, live_count, stillborn_count, notes, created_by,kind)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+          occurred_on, live_count, stillborn_count, notes, created_by,kind,entry_mode)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
         [accountId, context.propertyId, pregnancy.id, pregnancy.cow_id, input.occurredOn,
-          input.calves.length, input.stillbornCount, input.notes ?? null, auth.userId,input.kind??'NORMAL']);
+          input.calves.length+(input.existingCalfIds?.length??0), input.stillbornCount, input.notes ?? null, auth.userId,input.kind??'NORMAL',input.entryMode??'TRACKED']);
       const ownership = await client.query<{ party_id: string; ownership_percent: string; is_primary: boolean }>(
         `SELECT party_id, ownership_percent::text, is_primary FROM animal_ownership
          WHERE animal_id = $1 AND valid_until IS NULL`, [pregnancy.cow_id]);
       if (input.calves.some(calf=>!calf.owners?.length)&&!ownership.rows.length) throw invalidRequest('MOTHER_OWNERS_REQUIRED',
         'Asigna propietarios a la madre antes de registrar sus crías.');
-      const calves: Array<Awaited<ReturnType<typeof insertAnimalInTransaction>> & {birthCondition:string}> = [];
+      const calves: Array<{id:string;name:string;birthCondition:string}> = [];
       for (const calf of input.calves) {
         const owners=calf.owners??ownership.rows.map(owner=>({partyId:owner.party_id,
           percent:Number(owner.ownership_percent),isPrimary:owner.is_primary}));
@@ -534,10 +555,26 @@ export async function recordBirth(auth: AuthState, context: PropertyContext,
           VALUES($1,$2,$3)`,[birth.rows[0]!.id,calfId,calf.birthCondition??'ALIVE']);
         calves.push({ ...created, birthCondition:calf.birthCondition??'ALIVE' });
       }
-      await client.query(`UPDATE reproduction_pregnancy SET status = 'BORN',
+      // Append existing calves after new ones to preserve photo upload indexes.
+      for (const calfId of [...(input.existingCalfIds ?? [])].sort()) {
+        const existing=await client.query<{id:string;name:string;sex:string;earTagCode:string|null}>(`
+          SELECT c.id,c.name,c.sex,c.ear_tag_code AS "earTagCode" FROM animal c
+          WHERE c.id=$1 AND c.account_id=$2 AND c.property_id=$3 AND c.birth_date=$4
+            AND c.record_status='CURRENT' AND c.species_code='BOVINE' AND c.transferred_out_at IS NULL
+            AND c.id<>$5 AND EXISTS (SELECT FROM animal_parentage ap WHERE ap.child_animal_id=c.id
+              AND ap.property_id=$3 AND ap.role='MOTHER' AND ap.parent_animal_id=$5 AND ap.removed_at IS NULL)
+            AND NOT EXISTS (SELECT FROM reproduction_birth_calf bc WHERE bc.animal_id=c.id)
+          FOR UPDATE OF c`,[calfId,accountId,context.propertyId,input.occurredOn,pregnancy.cow_id]);
+        const calf=existing.rows[0];
+        if(!calf) throw invalidRequest('INVALID_EXISTING_CALF','Revisa la madre, la fecha y si la cría ya tiene un parto asociado.');
+        await client.query(`INSERT INTO reproduction_birth_calf(birth_id,animal_id,birth_condition)
+          VALUES($1,$2,'UNKNOWN')`,[birth.rows[0]!.id,calf.id]);
+        calves.push({...calf,birthCondition:'UNKNOWN'});
+      }
+      if(pregnancy.id) await client.query(`UPDATE reproduction_pregnancy SET status = 'BORN',
         resolved_at = now(), resolved_by = $2 WHERE id = $1`, [pregnancy.id, auth.userId]);
       const response = { id: birth.rows[0]!.id, pregnancyId: pregnancy.id,
-        motherId: pregnancy.cow_id, motherName:mother.rows[0].name,
+        entryMode:input.entryMode??'TRACKED', motherId: pregnancy.cow_id, motherName:mother.rows[0].name,
         kind:input.kind??'NORMAL',notes:input.notes??null,occurredOn: input.occurredOn, calves,
         liveCount: calves.length, stillbornCount: input.stillbornCount };
       await audit(client, auth, context, metadata, 'REPRODUCTION_BIRTH_REGISTERED',
@@ -555,18 +592,19 @@ export async function recordLoss(auth: AuthState, context: PropertyContext,
       await requireSection(client,context,'REPRODUCTION_LOSSES');
       if (input.occurredOn > today) throw invalidRequest('FUTURE_REPRODUCTION_DATE',
         'La fecha de la pérdida no puede ser futura.');
-      const pregnancy = await lockPregnancy(client, context, input.pregnancyId);
+      const pregnancy = await outcomeSource(client, context, accountId, input);
       if (pregnancy.account_id !== accountId || input.occurredOn < pregnancy.confirmed_on)
         throw invalidRequest('LOSS_DATE_INVALID', 'La pérdida no puede preceder a la confirmación.');
       const result = await client.query<{ id: string }>(
         `INSERT INTO reproduction_loss(account_id, property_id, pregnancy_id, cow_id,
-         occurred_on, notes, created_by) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+         occurred_on, notes, created_by,entry_mode,approximate_date,loss_cause,estimated_months) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
         [accountId, context.propertyId, pregnancy.id, pregnancy.cow_id,
-          input.occurredOn, input.notes, auth.userId]);
-      await client.query(`UPDATE reproduction_pregnancy SET status = 'LOST',
+          input.occurredOn, input.notes, auth.userId,input.entryMode??'TRACKED',input.approximateDate??false,input.cause??null,input.estimatedMonths??null]);
+      if(pregnancy.id) await client.query(`UPDATE reproduction_pregnancy SET status = 'LOST',
         resolved_at = now(), resolved_by = $2 WHERE id = $1`, [pregnancy.id, auth.userId]);
       const response = { id: result.rows[0]!.id, pregnancyId: pregnancy.id,
-        cowId: pregnancy.cow_id, occurredOn: input.occurredOn, notes: input.notes };
+        cowId: pregnancy.cow_id, occurredOn: input.occurredOn, notes: input.notes, entryMode:input.entryMode??'TRACKED',
+        approximateDate:input.approximateDate??false,cause:input.cause??null,estimatedMonths:input.estimatedMonths??null };
       await audit(client, auth, context, metadata, 'REPRODUCTION_LOSS_REGISTERED',
         'REPRODUCTION_LOSS', response.id, null, response);
       return response;

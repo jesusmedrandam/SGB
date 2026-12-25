@@ -45,9 +45,21 @@ export const createServiceSchema = z.object({
     ctx.addIssue({ code: 'custom', path: ['donorId'], message: 'La donante requiere transferencia de embriones.' });
 });
 
+const outcome = {
+  entryMode: z.enum(['TRACKED','DIRECT','HISTORICAL']).optional(),
+  pregnancyId: z.uuid().optional(),
+  cowId: z.uuid().optional(),
+  occurredOn: z.iso.date(),
+};
+function validSource(v: {entryMode?: string | undefined; pregnancyId?: string | undefined; cowId?: string | undefined}) {
+  return (v.entryMode ?? 'TRACKED') === 'TRACKED'
+    ? Boolean(v.pregnancyId && !v.cowId) : Boolean(v.cowId && !v.pregnancyId);
+}
+const sourceMessage = 'Selecciona una preñez o indica la hembra para un registro sin preñez.';
 export const createBirthSchema = z.object({
-  pregnancyId: z.uuid(), occurredOn: z.iso.date(),
+  ...outcome,
   kind:z.enum(['NORMAL','ASSISTED','CAESAREAN','UNKNOWN']).optional(),
+  existingCalfIds: z.array(z.uuid()).max(8).refine(ids=>new Set(ids).size===ids.length).optional(),
   calves:z.array(z.object({name:createAnimalSchema.shape.name,sex:createAnimalSchema.shape.sex,
     earTagCode:createAnimalSchema.shape.earTagCode,description:createAnimalSchema.shape.description,
     groupId:z.uuid(),initialWeight:createAnimalSchema.shape.initialWeight,
@@ -58,14 +70,17 @@ export const createBirthSchema = z.object({
       'Indica juntos el peso y su unidad.')).max(8),
   stillbornCount: z.number().int().min(0).max(8),
   notes: z.string().trim().max(5000).nullable().optional(),
-}).refine((value) => value.calves.length + value.stillbornCount > 0
-  && value.calves.length + value.stillbornCount <= 8,
-  'El parto debe registrar entre una y ocho crías.');
+}).refine((value) => value.calves.length + (value.existingCalfIds?.length ?? 0) + value.stillbornCount > 0
+  && value.calves.length + (value.existingCalfIds?.length ?? 0) + value.stillbornCount <= 8,
+  'El parto debe registrar entre una y ocho crías.').refine(validSource,sourceMessage);
 
 export const createLossSchema = z.object({
-  pregnancyId: z.uuid(), occurredOn: z.iso.date(),
+  ...outcome,
+  approximateDate: z.boolean().optional(),
+  cause: z.string().trim().min(1).max(240).nullable().optional(),
+  estimatedMonths: z.number().min(0).max(10).nullable().optional(),
   notes: z.string().trim().min(1).max(5000),
-});
+}).refine(validSource,sourceMessage);
 
 export const reproductionSettingSchema = z.object({
   daysAfterBirthHeat: z.number().int().min(0).max(365),
