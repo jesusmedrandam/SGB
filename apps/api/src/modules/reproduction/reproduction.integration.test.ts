@@ -95,6 +95,9 @@ test('la reproducción conserva propiedad, parentesco, espera y auditoría', asy
       cowId: mother.id, heatId: heat.id,
       conceptionMethod: 'NATURAL', confirmationMethod: 'PALPATION',
       confirmedOn: '2023-02-01' }, metadata);
+    await assert.rejects(()=>recordLoss(auth,context,{cowId:mother.id,entryMode:'DIRECT',
+      occurredOn:'2023-03-01',notes:'Sin vínculo'},metadata),
+      (error:{code?:string})=>error.code==='PREGNANCY_LINK_REQUIRED');
     assert.equal(pregnancy.fatherId, father.id);
     assert.equal(pregnancy.gestationDays, 20);
     assert.equal(pregnancy.expectedBirthOn, '2023-10-22');
@@ -243,5 +246,22 @@ test('la reproducción conserva propiedad, parentesco, espera y auditoría', asy
     await assert.rejects(()=>recordMilk(auth,context,{cowId:mother.id,
       producedOn:today,shift:'NIGHT',liters:1,source:'MANUAL'},metadata),
     (error:{code?:string})=>error.code==='MILKING_UNAVAILABLE');
+    const past=await createAnimal(auth,context,{name:'Cría histórica',sex:'FEMALE',speciesCode:'BOVINE',
+      birthDate:'2022-05-01',entryDate:'2022-05-01',groupId:group.id,mother:{animalId:mother.id}},metadata);
+    const historical={entryMode:'HISTORICAL' as const,cowId:mother.id,occurredOn:'2022-05-01',
+      calves:[],existingCalfIds:[past.id],stillbornCount:0};
+    await assert.rejects(()=>recordBirth(auth,context,{...historical,occurredOn:'2022-05-02'},metadata));
+    const linkedBirth=await recordBirth(auth,context,historical,metadata);
+    assert.equal(linkedBirth.pregnancyId,null);
+    assert.equal(linkedBirth.calves[0]?.id,past.id);
+    await assert.rejects(()=>recordBirth(auth,context,historical,metadata));
+    const beforeLoss=await listReproduction(context);
+    const direct=await recordLoss(auth,context,{entryMode:'DIRECT',cowId:mother.id,occurredOn:'2022-12-01',
+      notes:'No se detectó preñez',cause:'Desconocida',approximateDate:true},metadata);
+    assert.equal(direct.pregnancyId,null);
+    assert.equal(direct.approximateDate,true);
+    assert.equal((await listReproduction(context)).pregnancies.length,beforeLoss.pregnancies.length);
+    await assert.rejects(()=>recordLoss(auth,context,{entryMode:'DIRECT',cowId:father.id,
+      occurredOn:'2022-12-01',notes:'Inválido'},metadata));
   } finally { await pool.end(); }
 });
